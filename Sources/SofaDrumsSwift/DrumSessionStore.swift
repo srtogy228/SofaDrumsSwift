@@ -18,7 +18,7 @@ final class DrumSessionStore: ObservableObject {
 
     @Published var presetName: String = "METAL"
     @Published var takeName: String = "TAKE 02"
-    @Published var zoneRects: [DrumZoneID: CGRect] = [:]
+    @Published var padConfigs: [DrumZoneID: PadConfig] = [:]
     @Published var isCalibrating: Bool = false
     @Published var selectedCalibrationZone: DrumZoneID = .snare
     @Published var muteBuiltInAudio: Bool = false {
@@ -38,81 +38,106 @@ final class DrumSessionStore: ObservableObject {
     private let cooldownLock = NSLock()
     private var lastZoneTriggerUptime: [DrumZoneID: TimeInterval] = [:]
     private let zoneCooldown: TimeInterval = 0.090
-    private let calibrationStorageKey = "SofaDrumsSwift.zoneRects.v1"
+    private let calibrationStorageKey = "SofaDrumsSwift.padConfigs.v2"
 
     init() {
         for zone in DrumZoneID.allCases {
             lastVelocityPerZone[zone] = 0
             lastHitTimePerZone[zone] = -10.0
             zoneHistory[zone] = []
-            zoneRects[zone] = zone.defaultRect
+            padConfigs[zone] = PadConfig.defaultFor(zone)
         }
-        loadSavedZoneRects()
-        camera.updateZoneRects(zoneRects)
+        loadSavedPadConfigs()
+        syncCameraRects()
+    }
+
+    func padConfig(for zone: DrumZoneID) -> PadConfig {
+        padConfigs[zone] ?? PadConfig.defaultFor(zone)
     }
 
     func rect(for zone: DrumZoneID) -> CGRect {
-        zoneRects[zone] ?? zone.defaultRect
+        padConfig(for: zone).rect
     }
 
     /// Перемещает центр пэда в нормализованные координаты [0..1] и сохраняет калибровку.
     func moveZone(_ zone: DrumZoneID, normalizedCenter: CGPoint) {
-        var r = rect(for: zone)
-        let cx = max(r.width * 0.5, min(1.0 - r.width * 0.5, Double(normalizedCenter.x)))
-        let cy = max(r.height * 0.5, min(1.0 - r.height * 0.5, Double(normalizedCenter.y)))
-        r.origin.x = cx - r.width * 0.5
-        r.origin.y = cy - r.height * 0.5
-        zoneRects[zone] = r
+        var cfg = padConfig(for: zone)
+        let cx = max(cfg.width * 0.5, min(1.0 - cfg.width * 0.5, Double(normalizedCenter.x)))
+        let cy = max(cfg.height * 0.5, min(1.0 - cfg.height * 0.5, Double(normalizedCenter.y)))
+        cfg.x = cx - cfg.width * 0.5
+        cfg.y = cy - cfg.height * 0.5
+        padConfigs[zone] = cfg
         selectedCalibrationZone = zone
-        camera.updateZoneRects(zoneRects)
-        saveZoneRects()
+        syncCameraRects()
+        savePadConfigs()
     }
 
-    /// Масштабирует размер выбранного пэда вокруг его центра и сохраняет калибровку.
+    /// Масштабирует ширину и/или высоту пэда вокруг его центра.
+    func scaleZone(_ zone: DrumZoneID, widthFactor: Double, heightFactor: Double) {
+        var cfg = padConfig(for: zone)
+        let cx = cfg.x + cfg.width * 0.5
+        let cy = cfg.y + cfg.height * 0.5
+        cfg.width = max(0.06, min(0.50, cfg.width * widthFactor))
+        cfg.height = max(0.05, min(0.45, cfg.height * heightFactor))
+        cfg.x = max(0.0, min(1.0 - cfg.width, cx - cfg.width * 0.5))
+        cfg.y = max(0.0, min(1.0 - cfg.height, cy - cfg.height * 0.5))
+        padConfigs[zone] = cfg
+        syncCameraRects()
+        savePadConfigs()
+    }
+
     func scaleZone(_ zone: DrumZoneID, factor: Double) {
-        var r = rect(for: zone)
-        let cx = r.midX
-        let cy = r.midY
-        let newW = max(0.08, min(0.42, Double(r.width) * factor))
-        let newH = max(0.07, min(0.36, Double(r.height) * factor))
-        r = CGRect(
-            x: max(0.0, min(1.0 - newW, Double(cx) - newW * 0.5)),
-            y: max(0.0, min(1.0 - newH, Double(cy) - newH * 0.5)),
-            width: newW,
-            height: newH
-        )
-        zoneRects[zone] = r
-        camera.updateZoneRects(zoneRects)
-        saveZoneRects()
+        scaleZone(zone, widthFactor: factor, heightFactor: factor)
     }
 
-    /// Сбрасывает все 9 зон к дефолтной раскладке.
+    /// Меняет форму пэда (Овал → Прямоуг. → Ромб).
+    func cycleZoneShape(_ zone: DrumZoneID) {
+        var cfg = padConfig(for: zone)
+        cfg.shape = cfg.shape.next
+        padConfigs[zone] = cfg
+        savePadConfigs()
+    }
+
+    /// Поворачивает пэд на заданный угол (в градусах).
+    func rotateZone(_ zone: DrumZoneID, deltaDeg: Double) {
+        var cfg = padConfig(for: zone)
+        cfg.angleDeg = max(-60.0, min(60.0, cfg.angleDeg + deltaDeg))
+        padConfigs[zone] = cfg
+        savePadConfigs()
+    }
+
+    /// Сбрасывает все 9 зон к дефолтной раскладке, размерам и формам.
     func resetZonePositions() {
         for zone in DrumZoneID.allCases {
-            zoneRects[zone] = zone.defaultRect
+            padConfigs[zone] = PadConfig.defaultFor(zone)
         }
-        camera.updateZoneRects(zoneRects)
+        syncCameraRects()
         UserDefaults.standard.removeObject(forKey: calibrationStorageKey)
     }
 
-    private func saveZoneRects() {
-        var payload: [String: [Double]] = [:]
-        for (zone, r) in zoneRects {
-            payload[zone.rawValue] = [Double(r.origin.x), Double(r.origin.y), Double(r.width), Double(r.height)]
+    private func syncCameraRects() {
+        let rects = Dictionary(uniqueKeysWithValues: DrumZoneID.allCases.map { ($0, padConfig(for: $0).rect) })
+        camera.updateZoneRects(rects)
+    }
+
+    private func savePadConfigs() {
+        var payload: [String: PadConfig] = [:]
+        for (zone, cfg) in padConfigs {
+            payload[zone.rawValue] = cfg
         }
         if let data = try? JSONEncoder().encode(payload) {
             UserDefaults.standard.set(data, forKey: calibrationStorageKey)
         }
     }
 
-    private func loadSavedZoneRects() {
+    private func loadSavedPadConfigs() {
         guard let data = UserDefaults.standard.data(forKey: calibrationStorageKey),
-              let payload = try? JSONDecoder().decode([String: [Double]].self, from: data) else {
+              let payload = try? JSONDecoder().decode([String: PadConfig].self, from: data) else {
             return
         }
         for zone in DrumZoneID.allCases {
-            if let arr = payload[zone.rawValue], arr.count == 4 {
-                zoneRects[zone] = CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
+            if let cfg = payload[zone.rawValue] {
+                padConfigs[zone] = cfg
             }
         }
     }

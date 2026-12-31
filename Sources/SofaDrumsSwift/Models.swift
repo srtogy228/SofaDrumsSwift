@@ -109,6 +109,55 @@ enum DrumZoneID: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Форма визуального и сенсорного пэда на 02 | HIT MAP.
+enum PadShape: String, CaseIterable, Codable, Sendable {
+    case ellipse
+    case rectangle
+    case diamond
+
+    var title: String {
+        switch self {
+        case .ellipse: return "Овал"
+        case .rectangle: return "Прямоуг."
+        case .diamond: return "Ромб"
+        }
+    }
+
+    var next: PadShape {
+        switch self {
+        case .ellipse: return .rectangle
+        case .rectangle: return .diamond
+        case .diamond: return .ellipse
+        }
+    }
+}
+
+/// Полная геометрия одного пэда (нормализованные координаты [0..1], форма и угол наклона).
+struct PadConfig: Codable, Sendable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var angleDeg: Double
+    var shape: PadShape
+
+    var rect: CGRect {
+        CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    static func defaultFor(_ zone: DrumZoneID) -> PadConfig {
+        let r = zone.defaultRect
+        return PadConfig(
+            x: Double(r.origin.x),
+            y: Double(r.origin.y),
+            width: Double(r.width),
+            height: Double(r.height),
+            angleDeg: 0.0,
+            shape: zone.isFootZone ? .diamond : .ellipse
+        )
+    }
+}
+
 /// Подтверждённое событие физического удара.
 struct DrumHitEvent: Identifiable, Sendable {
     let id = UUID()

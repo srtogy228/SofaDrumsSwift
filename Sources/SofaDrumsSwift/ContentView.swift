@@ -94,50 +94,78 @@ private struct HitMapCameraPane: View {
                         Color(red: 0.05, green: 0.12, blue: 0.22)
                     }
 
-                    // 3D голографические пэды и выносные линии
+                    // 3D голографические пэды (Овал / Прямоуг. / Ромб + наклон) и выносные линии
                     Canvas { ctx, canvasSize in
                         let now = store.elapsedSeconds
                         for zone in DrumZoneID.allCases {
-                            let rect = store.rect(for: zone)
+                            let cfg = store.padConfig(for: zone)
+                            let rect = cfg.rect
                             let cx = rect.midX * canvasSize.width
                             let cy = rect.midY * canvasSize.height
-                            let rx = max(22, rect.width * canvasSize.width * 0.46)
-                            let ry = max(12, rect.height * canvasSize.height * 0.34)
+                            let rx = max(18, rect.width * canvasSize.width * 0.48)
+                            let ry = max(12, rect.height * canvasSize.height * 0.42)
                             let dt = now - (store.lastHitTimePerZone[zone] ?? -10)
                             let flash = max(0.0, 1.0 - dt / 0.32)
                             let col = zone.color
                             let isSelected = store.isCalibrating && store.selectedCalibrationZone == zone
 
-                            if zone.isFootZone {
+                            var localCtx = ctx
+                            localCtx.translateBy(x: cx, y: cy)
+                            if abs(cfg.angleDeg) > 0.1 {
+                                localCtx.rotate(by: .degrees(cfg.angleDeg))
+                            }
+
+                            switch cfg.shape {
+                            case .diamond:
                                 var diamond = Path()
-                                diamond.move(to: CGPoint(x: cx, y: cy - ry))
-                                diamond.addLine(to: CGPoint(x: cx + rx, y: cy))
-                                diamond.addLine(to: CGPoint(x: cx, y: cy + ry))
-                                diamond.addLine(to: CGPoint(x: cx - rx, y: cy))
+                                diamond.move(to: CGPoint(x: 0, y: -ry))
+                                diamond.addLine(to: CGPoint(x: rx, y: 0))
+                                diamond.addLine(to: CGPoint(x: 0, y: ry))
+                                diamond.addLine(to: CGPoint(x: -rx, y: 0))
                                 diamond.closeSubpath()
 
+                                var innerD = Path()
+                                innerD.move(to: CGPoint(x: 0, y: -ry * 0.58))
+                                innerD.addLine(to: CGPoint(x: rx * 0.58, y: 0))
+                                innerD.addLine(to: CGPoint(x: 0, y: ry * 0.58))
+                                innerD.addLine(to: CGPoint(x: -rx * 0.58, y: 0))
+                                innerD.closeSubpath()
+
                                 if flash > 0.05 || isSelected {
-                                    ctx.fill(diamond, with: .color(col.opacity(isSelected ? 0.30 : 0.45 * flash)))
+                                    localCtx.fill(diamond, with: .color(col.opacity(isSelected ? 0.30 : 0.45 * flash)))
                                 }
-                                ctx.stroke(diamond, with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 1.8)
-                            } else {
-                                let oval = CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2)
-                                let inner = CGRect(x: cx - rx * 0.62, y: cy - ry * 0.62, width: rx * 1.24, height: ry * 1.24)
+                                localCtx.stroke(diamond, with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 1.8)
+                                localCtx.stroke(innerD, with: .color(col.opacity(0.7)), lineWidth: 1.0)
+
+                            case .rectangle:
+                                let box = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
+                                let innerBox = CGRect(x: -rx * 0.72, y: -ry * 0.72, width: rx * 1.44, height: ry * 1.44)
+                                let outerPath = Path(roundedRect: box, cornerRadius: min(14, min(rx, ry) * 0.35))
+                                let innerPath = Path(roundedRect: innerBox, cornerRadius: min(9, min(rx, ry) * 0.25))
                                 if flash > 0.05 || isSelected {
-                                    ctx.fill(Path(ellipseIn: oval), with: .color(col.opacity(isSelected ? 0.32 : 0.50 * flash)))
+                                    localCtx.fill(outerPath, with: .color(col.opacity(isSelected ? 0.30 : 0.48 * flash)))
+                                }
+                                localCtx.stroke(outerPath, with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 2.0)
+                                localCtx.stroke(innerPath, with: .color(col.opacity(0.75)), lineWidth: 1.0)
+
+                            case .ellipse:
+                                let oval = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
+                                let inner = CGRect(x: -rx * 0.62, y: -ry * 0.62, width: rx * 1.24, height: ry * 1.24)
+                                if flash > 0.05 || isSelected {
+                                    localCtx.fill(Path(ellipseIn: oval), with: .color(col.opacity(isSelected ? 0.32 : 0.50 * flash)))
                                     if flash > 0.05 {
-                                        ctx.fill(Path(ellipseIn: inner), with: .color(Color.white.opacity(0.45 * flash)))
+                                        localCtx.fill(Path(ellipseIn: inner), with: .color(Color.white.opacity(0.45 * flash)))
                                     }
                                 }
-                                ctx.stroke(Path(ellipseIn: oval), with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 2.0)
-                                ctx.stroke(Path(ellipseIn: inner), with: .color(col.opacity(0.75)), lineWidth: 1.0)
+                                localCtx.stroke(Path(ellipseIn: oval), with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 2.0)
+                                localCtx.stroke(Path(ellipseIn: inner), with: .color(col.opacity(0.75)), lineWidth: 1.0)
                             }
 
                             // Центральная точка пэда
-                            let dot = CGRect(x: cx - 3, y: cy - 3, width: 6, height: 6)
-                            ctx.fill(Path(ellipseIn: dot), with: .color(.white))
+                            let dot = CGRect(x: -3, y: -3, width: 6, height: 6)
+                            localCtx.fill(Path(ellipseIn: dot), with: .color(.white))
 
-                            // Ломаная выноска к лейблу (скрываем в режиме калибровки, чтобы не мешала таскать)
+                            // Ломаная выноска к лейблу (скрываем в режиме калибровки)
                             if !store.isCalibrating {
                                 let off = zone.calloutOffset
                                 let lx = max(56, min(canvasSize.width - 56, (rect.midX + off.width) * canvasSize.width))
@@ -223,23 +251,42 @@ private struct HitMapCameraPane: View {
                 }
                 .overlay(alignment: .top) {
                     if store.isCalibrating {
-                        HStack(spacing: 8) {
-                            Text("КАЛИБРОВКА: \(store.selectedCalibrationZone.label) (тяните пэд мышкой)")
+                        let sel = store.selectedCalibrationZone
+                        let selCfg = store.padConfig(for: sel)
+                        HStack(spacing: 6) {
+                            Text(sel.label)
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 .foregroundStyle(limeAccent)
+
+                            Button(selCfg.shape.title) { store.cycleZoneShape(sel) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+
+                            Text("W").font(.system(size: 10, design: .monospaced)).foregroundStyle(mutedText)
+                            Button("−") { store.scaleZone(sel, widthFactor: 0.88, heightFactor: 1.0) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("+") { store.scaleZone(sel, widthFactor: 1.14, heightFactor: 1.0) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+
+                            Text("H").font(.system(size: 10, design: .monospaced)).foregroundStyle(mutedText)
+                            Button("−") { store.scaleZone(sel, widthFactor: 1.0, heightFactor: 0.88) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("+") { store.scaleZone(sel, widthFactor: 1.0, heightFactor: 1.14) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+
+                            Button("↺") { store.rotateZone(sel, deltaDeg: -5) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("↻") { store.rotateZone(sel, deltaDeg: 5) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+
                             Spacer()
-                            Button("−") { store.scaleZone(store.selectedCalibrationZone, factor: 0.88) }
-                                .buttonStyle(.bordered).controlSize(.mini)
-                            Button("+") { store.scaleZone(store.selectedCalibrationZone, factor: 1.14) }
-                                .buttonStyle(.bordered).controlSize(.mini)
-                            Button("Сброс зон") { store.resetZonePositions() }
+                            Button("Сброс") { store.resetZonePositions() }
                                 .buttonStyle(.bordered).controlSize(.mini)
                             Button("Готово") { store.isCalibrating = false }
                                 .buttonStyle(.borderedProminent).controlSize(.mini)
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 6)
-                        .background(Color(red: 0.05, green: 0.07, blue: 0.10).opacity(0.92))
+                        .background(Color(red: 0.05, green: 0.07, blue: 0.10).opacity(0.94))
                     }
                 }
             }
