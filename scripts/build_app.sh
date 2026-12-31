@@ -13,6 +13,7 @@ swiftc -O -parse-as-library \
   -target arm64-apple-macosx14.0 \
   -module-cache-path /tmp/sofa_swift_cache \
   -framework AVFoundation \
+  -framework AudioToolbox \
   -framework CoreAudio \
   -framework CoreMIDI \
   -framework CoreImage \

@@ -1,65 +1,139 @@
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 import Foundation
 
-/// Низколатентный аудиодвижок на AVAudioEngine:
-/// 1) Полифонический синтез и воспроизведение 9 барабанных зон.
-/// 2) Захват микрофона MacBook и детектор физических ударов (транзиентов).
+/// Сверхнизколатентный аудиодвижок на AVAudioSinkNode + AVAudioSourceNode:
+/// - Микрофон читается напрямую из real-time CoreAudio callback (без 100 мс задержки installTap).
+/// - Барабаны микшируются напрямую в real-time AVAudioSourceNode (без задержки AVAudioPlayerNode).
 final class DrumAudioEngine {
+    private struct ActiveVoice {
+        let zoneIndex: Int
+        var cursor: Int
+        let gain: Float
+    }
+
     private let engine = AVAudioEngine()
-    private var playerPool: [AVAudioPlayerNode] = []
-    private var poolCursor = 0
-    private var buffers: [DrumZoneID: AVAudioPCMBuffer] = [:]
-    private let sampleRate: Double = 44100.0
+    private var sourceNode: AVAudioSourceNode?
+    private var sinkNode: AVAudioSinkNode?
+
+    // Плоский массив сэмплов по индексу зоны (0..8) для быстрого доступа без словарей в audio-потоке
+    private var sampleTables: [[Float]] = []
+    private var activeVoices: [ActiveVoice] = []
+    private let voiceLock = NSLock()
+    private let maxVoices = 24
+
+    private var renderSampleRate: Double = 44100.0
 
     var muteBuiltInAudio = false
     var transientThreshold: Float = 0.06
-    var onPhysicalTransient: ((Float) -> Void)?
+    /// Вызывается прямо в real-time аудио-потоке при физическом стуке (для мгновенного триггера).
+    var onPhysicalTransientRealtime: ((Float) -> Void)?
 
     private var noiseFloor: Float = 0.008
     private var prevRMS: Float = 0.0
     private var lastTriggerTime: TimeInterval = 0
     private let refractorySeconds: TimeInterval = 0.048
-    private let lock = NSLock()
+    private let micLock = NSLock()
 
     private(set) var isMicrophoneActive = false
     private(set) var isAudioOutputActive = false
+    private(set) var estimatedLatencyMs: Double = 3.0
 
     init() {
-        setupPlaybackNodes()
-        synthesizeAllBuffers()
+        let hwRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        renderSampleRate = hwRate > 0 ? hwRate : 44100.0
+        synthesizeAllBuffers(sampleRate: renderSampleRate)
+        setupGraph()
     }
 
-    private func setupPlaybackNodes() {
-        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        for _ in 0..<16 {
-            let node = AVAudioPlayerNode()
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            playerPool.append(node)
+    private func setupGraph() {
+        let outFormat = AVAudioFormat(standardFormatWithSampleRate: renderSampleRate, channels: 1)!
+
+        // 1. Real-time полифонический микшер (AVAudioSourceNode) — 0 мс задержки планировщика
+        let src = AVAudioSourceNode(format: outFormat) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            guard let self else { return noErr }
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard let outBuf = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            let nFrames = Int(frameCount)
+
+            for i in 0..<nFrames { outBuf[i] = 0 }
+
+            if self.muteBuiltInAudio {
+                return noErr
+            }
+
+            self.voiceLock.lock()
+            var idx = 0
+            while idx < self.activeVoices.count {
+                var voice = self.activeVoices[idx]
+                let table = self.sampleTables[voice.zoneIndex]
+                let remaining = table.count - voice.cursor
+                let count = min(nFrames, remaining)
+                if count > 0 {
+                    let gain = voice.gain
+                    let start = voice.cursor
+                    for i in 0..<count {
+                        outBuf[i] += table[start + i] * gain
+                    }
+                    voice.cursor += count
+                }
+                if voice.cursor >= table.count {
+                    self.activeVoices.remove(at: idx)
+                } else {
+                    self.activeVoices[idx] = voice
+                    idx += 1
+                }
+            }
+            self.voiceLock.unlock()
+
+            // Мягкое ограничение (soft clip) против клиппинга
+            for i in 0..<nFrames {
+                outBuf[i] = tanhf(outBuf[i])
+            }
+            return noErr
         }
-        engine.mainMixerNode.outputVolume = 0.92
+        sourceNode = src
+        engine.attach(src)
+        engine.connect(src, to: engine.mainMixerNode, format: outFormat)
+        engine.mainMixerNode.outputVolume = 0.95
     }
 
-    func start() {
-        installMicrophoneTapIfAuthorized()
-        do {
-            try engine.start()
-            isAudioOutputActive = true
-        } catch {
-            isAudioOutputActive = false
+    private func configureLowLatencyIOBuffer(frames: UInt32 = 128) {
+        // Просим CoreAudio минимальный буфер 128 сэмплов (~2.7 мс @ 48 кГц) на устройстве вывода и ввода
+        for au in [engine.outputNode.audioUnit, engine.inputNode.audioUnit] {
+            guard let audioUnit = au else { continue }
+            var deviceID = AudioDeviceID(0)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            let status = AudioUnitGetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &deviceID,
+                &size
+            )
+            if status == noErr && deviceID != 0 {
+                var targetFrames = frames
+                var propAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyBufferFrameSize,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectSetPropertyData(
+                    deviceID,
+                    &propAddr,
+                    0,
+                    nil,
+                    UInt32(MemoryLayout<UInt32>.size),
+                    &targetFrames
+                )
+            }
         }
+        estimatedLatencyMs = (Double(frames) / renderSampleRate) * 1000.0
     }
 
-    func stop() {
-        if isMicrophoneActive {
-            engine.inputNode.removeTap(onBus: 0)
-            isMicrophoneActive = false
-        }
-        engine.stop()
-        isAudioOutputActive = false
-    }
-
-    private func installMicrophoneTapIfAuthorized() {
+    private func attachRealtimeMicSink() {
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
@@ -67,30 +141,71 @@ final class DrumAudioEngine {
             return
         }
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 256, format: inputFormat) { [weak self] buffer, _ in
-            self?.processMicBuffer(buffer)
+        if let existing = sinkNode {
+            engine.detach(existing)
+            sinkNode = nil
         }
+
+        // AVAudioSinkNode получает реальные 128-сэмпловые буферы CoreAudio (~2.7 мс вместо 100 мс у installTap!)
+        let sink = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList -> OSStatus in
+            guard let self else { return noErr }
+            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+            guard let data = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            self.processMicFrames(data, count: Int(frameCount))
+            return noErr
+        }
+        sinkNode = sink
+        engine.attach(sink)
+        engine.connect(inputNode, to: sink, format: inputFormat)
         isMicrophoneActive = true
     }
 
-    private func processMicBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData?[0] else { return }
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return }
+    func start() {
+        attachRealtimeMicSink()
+        configureLowLatencyIOBuffer(frames: 128)
+        engine.prepare()
+        do {
+            try engine.start()
+            isAudioOutputActive = true
+        } catch {
+            // Если микрофон не дал стартовать графу — запускаем хотя бы вывод
+            if let existing = sinkNode {
+                engine.detach(existing)
+                sinkNode = nil
+                isMicrophoneActive = false
+            }
+            do {
+                try engine.start()
+                isAudioOutputActive = true
+            } catch {
+                isAudioOutputActive = false
+            }
+        }
+    }
 
+    func stop() {
+        engine.stop()
+        voiceLock.lock()
+        activeVoices.removeAll()
+        voiceLock.unlock()
+        isAudioOutputActive = false
+        isMicrophoneActive = false
+    }
+
+    private func processMicFrames(_ samples: UnsafePointer<Float>, count: Int) {
+        guard count > 0 else { return }
         var sumSq: Float = 0
         var peak: Float = 0
-        for i in 0..<frameCount {
-            let s = channelData[i]
+        for i in 0..<count {
+            let s = samples[i]
             sumSq += s * s
             let a = abs(s)
             if a > peak { peak = a }
         }
-        let rms = sqrt(sumSq / Float(frameCount))
+        let rms = sqrtf(sumSq / Float(count))
         let now = ProcessInfo.processInfo.systemUptime
 
-        lock.lock()
+        micLock.lock()
         let flux = max(0, rms - prevRMS)
         prevRMS = rms
         if rms < transientThreshold {
@@ -106,80 +221,66 @@ final class DrumAudioEngine {
             lastTriggerTime = now
             triggeredPeak = min(1.0, peak)
         }
-        lock.unlock()
+        micLock.unlock()
 
         if let hitPeak = triggeredPeak {
-            onPhysicalTransient?(hitPeak)
+            onPhysicalTransientRealtime?(hitPeak)
         }
     }
 
-    /// Мгновенно воспроизводит барабан с учётом MIDI velocity (1..127).
+    /// Мгновенно ставит барабан в real-time микшер (вызывается из любого потока, 0 мс планировщика).
     func trigger(zone: DrumZoneID, velocity: Int) {
-        guard !muteBuiltInAudio, isAudioOutputActive, let buffer = buffers[zone] else { return }
+        guard !muteBuiltInAudio, isAudioOutputActive,
+              let zoneIdx = DrumZoneID.allCases.firstIndex(of: zone) else { return }
         let vel = Float(max(1, min(127, velocity))) / 127.0
         let gain = 0.22 + 0.78 * vel
 
-        lock.lock()
-        let node = playerPool[poolCursor]
-        poolCursor = (poolCursor + 1) % playerPool.count
-        lock.unlock()
-
-        node.volume = gain
-        if node.isPlaying { node.stop() }
-        node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        node.play()
+        voiceLock.lock()
+        if activeVoices.count >= maxVoices {
+            activeVoices.removeFirst()
+        }
+        activeVoices.append(ActiveVoice(zoneIndex: zoneIdx, cursor: 0, gain: gain))
+        voiceLock.unlock()
     }
 
-    // MARK: - Процедурный синтез 9 барабанных буферов в памяти
+    // MARK: - Процедурный синтез 9 барабанных таблиц под частоту CoreAudio
 
-    private func synthesizeAllBuffers() {
-        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        for zone in DrumZoneID.allCases {
-            let samples = synthesizeSamples(for: zone)
-            guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else {
-                continue
-            }
-            buf.frameLength = AVAudioFrameCount(samples.count)
-            if let dst = buf.floatChannelData?[0] {
-                for i in 0..<samples.count {
-                    dst[i] = samples[i]
-                }
-            }
-            buffers[zone] = buf
+    private func synthesizeAllBuffers(sampleRate sr: Double) {
+        sampleTables = DrumZoneID.allCases.map { zone in
+            synthesizeSamples(for: zone, sr: sr)
         }
     }
 
-    private func synthesizeSamples(for zone: DrumZoneID) -> [Float] {
-        let sr = sampleRate
+    private func synthesizeSamples(for zone: DrumZoneID, sr: Double) -> [Float] {
         switch zone {
         case .leftKick:
-            return synthKick(count: Int(sr * 0.28), baseHz: 46.0)
+            return synthKick(count: Int(sr * 0.28), sr: sr, baseHz: 46.0)
         case .rightKick:
-            return synthKick(count: Int(sr * 0.28), baseHz: 51.0)
+            return synthKick(count: Int(sr * 0.28), sr: sr, baseHz: 51.0)
         case .snare:
-            return synthSnare(count: Int(sr * 0.24))
+            return synthSnare(count: Int(sr * 0.24), sr: sr)
         case .rackTom:
-            return synthTom(count: Int(sr * 0.30), startHz: 188.0, endHz: 108.0)
+            return synthTom(count: Int(sr * 0.30), sr: sr, startHz: 188.0, endHz: 108.0)
         case .floorTom:
-            return synthTom(count: Int(sr * 0.36), startHz: 118.0, endHz: 66.0)
+            return synthTom(count: Int(sr * 0.36), sr: sr, startHz: 118.0, endHz: 66.0)
         case .hiHat:
-            return synthCymbal(count: Int(sr * 0.12), decay: 28.0, bells: [3150.0, 4720.0])
+            return synthCymbal(count: Int(sr * 0.12), sr: sr, decay: 28.0, bells: [3150.0, 4720.0])
         case .ride:
-            return synthCymbal(count: Int(sr * 0.44), decay: 6.5, bells: [540.0, 860.0, 1340.0])
+            return synthCymbal(count: Int(sr * 0.44), sr: sr, decay: 6.5, bells: [540.0, 860.0, 1340.0])
         case .crash1:
-            return synthCymbal(count: Int(sr * 0.54), decay: 4.5, bells: [410.0, 690.0, 1120.0])
+            return synthCymbal(count: Int(sr * 0.54), sr: sr, decay: 4.5, bells: [410.0, 690.0, 1120.0])
         case .crash2:
-            return synthCymbal(count: Int(sr * 0.54), decay: 4.8, bells: [465.0, 780.0, 1290.0])
+            return synthCymbal(count: Int(sr * 0.54), sr: sr, decay: 4.8, bells: [465.0, 780.0, 1290.0])
         }
     }
 
-    private func synthKick(count: Int, baseHz: Double) -> [Float] {
+    private func synthKick(count: Int, sr: Double, baseHz: Double) -> [Float] {
         var out = [Float](repeating: 0, count: count)
         var phase = 0.0
         for i in 0..<count {
-            let t = Double(i) / sampleRate
+            let t = Double(i) / sr
             let freq = baseHz + 135.0 * exp(-t * 36.0)
-            phase += 2.0 * .pi * freq / sampleRate
+            phase += 2.0 * .pi * freq / sr
             let body = sin(phase) * exp(-t * 9.2)
             let click = (Double.random(in: -1...1) * 0.35 + sin(2.0 * .pi * 1750.0 * t)) * exp(-t * 140.0)
             out[i] = Float(max(-1.0, min(1.0, body * 0.92 + click * 0.25)))
@@ -187,14 +288,14 @@ final class DrumAudioEngine {
         return out
     }
 
-    private func synthSnare(count: Int) -> [Float] {
+    private func synthSnare(count: Int, sr: Double) -> [Float] {
         var out = [Float](repeating: 0, count: count)
         var phase = 0.0
         var prevNoise = 0.0
         for i in 0..<count {
-            let t = Double(i) / sampleRate
+            let t = Double(i) / sr
             let freq = 175.0 + 48.0 * exp(-t * 50.0)
-            phase += 2.0 * .pi * freq / sampleRate
+            phase += 2.0 * .pi * freq / sr
             let body = sin(phase) * exp(-t * 17.5)
             let raw = Double.random(in: -1...1)
             let hp = raw - 0.65 * prevNoise
@@ -205,13 +306,13 @@ final class DrumAudioEngine {
         return out
     }
 
-    private func synthTom(count: Int, startHz: Double, endHz: Double) -> [Float] {
+    private func synthTom(count: Int, sr: Double, startHz: Double, endHz: Double) -> [Float] {
         var out = [Float](repeating: 0, count: count)
         var phase = 0.0
         for i in 0..<count {
-            let t = Double(i) / sampleRate
+            let t = Double(i) / sr
             let freq = endHz + (startHz - endHz) * exp(-t * 16.0)
-            phase += 2.0 * .pi * freq / sampleRate
+            phase += 2.0 * .pi * freq / sr
             let body = sin(phase) * exp(-t * 7.4)
             let attack = Double.random(in: -1...1) * 0.16 * exp(-t * 95.0)
             out[i] = Float(max(-1.0, min(1.0, body * 0.90 + attack)))
@@ -219,11 +320,11 @@ final class DrumAudioEngine {
         return out
     }
 
-    private func synthCymbal(count: Int, decay: Double, bells: [Double]) -> [Float] {
+    private func synthCymbal(count: Int, sr: Double, decay: Double, bells: [Double]) -> [Float] {
         var out = [Float](repeating: 0, count: count)
         var prev = 0.0
         for i in 0..<count {
-            let t = Double(i) / sampleRate
+            let t = Double(i) / sr
             let raw = Double.random(in: -1...1)
             let hp = raw - 0.85 * prev
             prev = raw

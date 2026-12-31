@@ -32,8 +32,9 @@ final class DrumSessionStore: ObservableObject {
 
     private var startUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var timer: Timer?
+    private let cooldownLock = NSLock()
     private var lastZoneTriggerUptime: [DrumZoneID: TimeInterval] = [:]
-    private let zoneCooldown: TimeInterval = 0.095
+    private let zoneCooldown: TimeInterval = 0.090
 
     init() {
         for zone in DrumZoneID.allCases {
@@ -53,10 +54,42 @@ final class DrumSessionStore: ObservableObject {
         }
 
         audioEngine.transientThreshold = Float(micThreshold)
-        audioEngine.onPhysicalTransient = { [weak self] audioPeak in
-            guard let self else { return }
+        // Прямой триггер звука и CoreMIDI прямо в аудио-потоке (без ожидания MainActor / UI!)
+        let camRef = camera
+        let audioRef = audioEngine
+        let midiRef = midiOut
+        let cdLock = cooldownLock
+        let cdSec = zoneCooldown
+        let sessionStart = startUptime
+
+        audioEngine.onPhysicalTransientRealtime = { [weak self] audioPeak in
+            let uptime = ProcessInfo.processInfo.systemUptime
+            guard let (zone, motionEnergy) = camRef.pickActiveZone(minEnergy: 0.014) else {
+                return
+            }
+
+            cdLock.lock()
+            let prev = self?.lastZoneTriggerUptime[zone] ?? -10.0
+            if (uptime - prev) < cdSec {
+                cdLock.unlock()
+                return
+            }
+            self?.lastZoneTriggerUptime[zone] = uptime
+            cdLock.unlock()
+
+            let normAudio = Double(max(0, min(1, audioPeak)))
+            let normMotion = min(1.0, motionEnergy / 0.25)
+            let combined = 0.72 * normAudio + 0.28 * normMotion
+            let velocity = max(1, min(127, Int(round(1.0 + pow(combined, 0.85) * 126.0))))
+
+            // Мгновенный звук и MIDI (< 3 мс от физического контакта)
+            audioRef.trigger(zone: zone, velocity: velocity)
+            midiRef.sendHit(note: zone.midiNote, velocity: velocity)
+
+            // Обновление HUD — асинхронно на MainActor
+            let now = uptime - sessionStart
             Task { @MainActor [weak self] in
-                self?.handlePhysicalTransient(audioPeak: audioPeak)
+                self?.recordHitUI(zone: zone, velocity: velocity, now: now, source: "physical_rt")
             }
         }
 
@@ -106,35 +139,21 @@ final class DrumSessionStore: ObservableObject {
                     self.audioEngine.start()
                     let camLabel = camGranted ? "CAM ON" : "CAM OFF"
                     let micLabel = (micGranted && self.audioEngine.isMicrophoneActive) ? "MIC ON" : "MIC OFF"
-                    let midiLabel = self.midiOut.isReady ? "CoreMIDI ON" : "MIDI OFF"
-                    self.statusText = "\(camLabel) • \(micLabel) • \(midiLabel)"
+                    let bufLabel = String(format: "%.1fms", self.audioEngine.estimatedLatencyMs)
+                    let midiLabel = self.midiOut.isReady ? "MIDI ON" : "MIDI OFF"
+                    self.statusText = "\(camLabel) • \(micLabel) • \(bufLabel) • \(midiLabel)"
                 }
             }
         }
     }
 
-    private func handlePhysicalTransient(audioPeak: Float) {
-        let uptime = ProcessInfo.processInfo.systemUptime
-        guard let (zone, motionEnergy) = camera.pickActiveZone(minEnergy: 0.014) else {
-            return
-        }
-        if let prev = lastZoneTriggerUptime[zone], (uptime - prev) < zoneCooldown {
-            return
-        }
-        lastZoneTriggerUptime[zone] = uptime
-
-        let normAudio = Double(max(0, min(1, audioPeak)))
-        let normMotion = min(1.0, motionEnergy / 0.25)
-        let combined = 0.72 * normAudio + 0.28 * normMotion
-        let velocity = max(1, min(127, Int(round(1.0 + pow(combined, 0.85) * 126.0))))
-        let now = uptime - startUptime
-        emitHit(zone: zone, velocity: velocity, now: now, source: "physical_hybrid")
-    }
-
     private func emitHit(zone: DrumZoneID, velocity: Int, now: TimeInterval, source: String) {
         audioEngine.trigger(zone: zone, velocity: velocity)
         midiOut.sendHit(note: zone.midiNote, velocity: velocity)
+        recordHitUI(zone: zone, velocity: velocity, now: now, source: source)
+    }
 
+    private func recordHitUI(zone: DrumZoneID, velocity: Int, now: TimeInterval, source: String) {
         let event = DrumHitEvent(timestamp: now, zone: zone, velocity: velocity, source: source)
         totalHits += 1
         lastActiveZone = zone

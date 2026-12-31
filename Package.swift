@@ -15,6 +15,7 @@ let package = Package(
             path: "Sources/SofaDrumsSwift",
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("CoreMIDI"),
                 .linkedFramework("CoreImage"),
