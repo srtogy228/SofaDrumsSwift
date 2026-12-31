@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private let bgDark = Color(red: 0.04, green: 0.06, blue: 0.08)
@@ -73,7 +74,6 @@ private struct PerformanceCameraPane: View {
 
 private struct HitMapCameraPane: View {
     @ObservedObject var store: DrumSessionStore
-    @State private var draggingZone: DrumZoneID?
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -181,27 +181,21 @@ private struct HitMapCameraPane: View {
                             .allowsHitTesting(false)
                         }
 
-                        // Единый неподвижный слой перетаскивания (не срывает DragGesture на macOS)
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        let w = max(1.0, size.width)
-                                        let h = max(1.0, size.height)
-                                        if draggingZone == nil {
-                                            draggingZone = findClosestZone(at: value.startLocation, in: size)
-                                        }
-                                        if let z = draggingZone {
-                                            let nx = value.location.x / w
-                                            let ny = value.location.y / h
-                                            store.moveZone(z, normalizedCenter: CGPoint(x: nx, y: ny))
-                                        }
-                                    }
-                                    .onEnded { _ in
-                                        draggingZone = nil
-                                    }
-                            )
+                        // Нативный AppKit-перехватчик мыши (не срывается при 30/60 FPS перерисовках SwiftUI)
+                        PadDragOverlay(
+                            onStartDrag: { pt, viewSize in
+                                findClosestZone(at: pt, in: viewSize)
+                            },
+                            onDrag: { zone, pt, viewSize in
+                                let nx = pt.x / max(1.0, viewSize.width)
+                                let ny = pt.y / max(1.0, viewSize.height)
+                                store.moveZone(zone, normalizedCenter: CGPoint(x: nx, y: ny))
+                            },
+                            onScrollScale: { deltaY in
+                                let factor = deltaY > 0 ? 1.05 : 0.95
+                                store.scaleZone(store.selectedCalibrationZone, factor: factor)
+                            }
+                        )
                     } else {
                         ForEach(DrumZoneID.allCases) { zone in
                             let rect = store.rect(for: zone)
@@ -272,6 +266,61 @@ private struct HitMapCameraPane: View {
             }
         }
         return bestZone
+    }
+}
+
+/// Нативный AppKit-слой перетаскивания пэдов (mouseDown / mouseDragged / mouseUp / scrollWheel).
+private struct PadDragOverlay: NSViewRepresentable {
+    let onStartDrag: (CGPoint, CGSize) -> DrumZoneID?
+    let onDrag: (DrumZoneID, CGPoint, CGSize) -> Void
+    let onScrollScale: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> DragCatcherNSView {
+        let view = DragCatcherNSView()
+        view.onStartDrag = onStartDrag
+        view.onDrag = onDrag
+        view.onScrollScale = onScrollScale
+        return view
+    }
+
+    func updateNSView(_ nsView: DragCatcherNSView, context: Context) {
+        nsView.onStartDrag = onStartDrag
+        nsView.onDrag = onDrag
+        nsView.onScrollScale = onScrollScale
+    }
+}
+
+private final class DragCatcherNSView: NSView {
+    var onStartDrag: ((CGPoint, CGSize) -> DrumZoneID?)?
+    var onDrag: ((DrumZoneID, CGPoint, CGSize) -> Void)?
+    var onScrollScale: ((CGFloat) -> Void)?
+    private var activeZone: DrumZoneID?
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        activeZone = onStartDrag?(pt, bounds.size)
+        if let z = activeZone {
+            onDrag?(z, pt, bounds.size)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let z = activeZone else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        onDrag?(z, pt, bounds.size)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        activeZone = nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) > 0.2 {
+            onScrollScale?(event.scrollingDeltaY)
+        }
     }
 }
 
