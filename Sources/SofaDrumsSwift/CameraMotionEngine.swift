@@ -14,8 +14,19 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private var zoneEnergies: [DrumZoneID: Double] = [:]
     private let energyLock = NSLock()
 
+    private var zoneRects: [DrumZoneID: CGRect] = Dictionary(
+        uniqueKeysWithValues: DrumZoneID.allCases.map { ($0, $0.defaultRect) }
+    )
+    private let rectsLock = NSLock()
+
     var onFrame: ((CGImage) -> Void)?
     private(set) var isCameraRunning = false
+
+    func updateZoneRects(_ rects: [DrumZoneID: CGRect]) {
+        rectsLock.lock()
+        zoneRects = rects
+        rectsLock.unlock()
+    }
 
     func start() {
         queue.async { [weak self] in
@@ -122,9 +133,13 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
 
         if prevLuma.count == currentLuma.count {
+            rectsLock.lock()
+            let rectsSnapshot = zoneRects
+            rectsLock.unlock()
+
             var newEnergies: [DrumZoneID: Double] = [:]
             for zone in DrumZoneID.allCases {
-                let rect = zone.defaultRect
+                let rect = rectsSnapshot[zone] ?? zone.defaultRect
                 let x0 = max(0, Int(rect.minX * Double(gridW)))
                 let x1 = min(gridW - 1, Int(rect.maxX * Double(gridW)))
                 let y0 = max(0, Int(rect.minY * Double(gridH)))

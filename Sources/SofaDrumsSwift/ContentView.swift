@@ -97,14 +97,15 @@ private struct HitMapCameraPane: View {
                     Canvas { ctx, canvasSize in
                         let now = store.elapsedSeconds
                         for zone in DrumZoneID.allCases {
-                            let rect = zone.defaultRect
+                            let rect = store.rect(for: zone)
                             let cx = rect.midX * canvasSize.width
                             let cy = rect.midY * canvasSize.height
-                            let rx = max(24, rect.width * canvasSize.width * 0.46)
-                            let ry = max(13, rect.height * canvasSize.height * 0.34)
+                            let rx = max(22, rect.width * canvasSize.width * 0.46)
+                            let ry = max(12, rect.height * canvasSize.height * 0.34)
                             let dt = now - (store.lastHitTimePerZone[zone] ?? -10)
                             let flash = max(0.0, 1.0 - dt / 0.32)
                             let col = zone.color
+                            let isSelected = store.isCalibrating && store.selectedCalibrationZone == zone
 
                             if zone.isFootZone {
                                 var diamond = Path()
@@ -114,18 +115,20 @@ private struct HitMapCameraPane: View {
                                 diamond.addLine(to: CGPoint(x: cx - rx, y: cy))
                                 diamond.closeSubpath()
 
-                                if flash > 0.05 {
-                                    ctx.fill(diamond, with: .color(col.opacity(0.45 * flash)))
+                                if flash > 0.05 || isSelected {
+                                    ctx.fill(diamond, with: .color(col.opacity(isSelected ? 0.30 : 0.45 * flash)))
                                 }
-                                ctx.stroke(diamond, with: .color(col), lineWidth: flash > 0.1 ? 3.2 : 1.8)
+                                ctx.stroke(diamond, with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 1.8)
                             } else {
                                 let oval = CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2)
                                 let inner = CGRect(x: cx - rx * 0.62, y: cy - ry * 0.62, width: rx * 1.24, height: ry * 1.24)
-                                if flash > 0.05 {
-                                    ctx.fill(Path(ellipseIn: oval), with: .color(col.opacity(0.50 * flash)))
-                                    ctx.fill(Path(ellipseIn: inner), with: .color(Color.white.opacity(0.45 * flash)))
+                                if flash > 0.05 || isSelected {
+                                    ctx.fill(Path(ellipseIn: oval), with: .color(col.opacity(isSelected ? 0.32 : 0.50 * flash)))
+                                    if flash > 0.05 {
+                                        ctx.fill(Path(ellipseIn: inner), with: .color(Color.white.opacity(0.45 * flash)))
+                                    }
                                 }
-                                ctx.stroke(Path(ellipseIn: oval), with: .color(col), lineWidth: flash > 0.1 ? 3.2 : 2.0)
+                                ctx.stroke(Path(ellipseIn: oval), with: .color(isSelected ? .white : col), lineWidth: (flash > 0.1 || isSelected) ? 3.2 : 2.0)
                                 ctx.stroke(Path(ellipseIn: inner), with: .color(col.opacity(0.75)), lineWidth: 1.0)
                             }
 
@@ -133,42 +136,109 @@ private struct HitMapCameraPane: View {
                             let dot = CGRect(x: cx - 3, y: cy - 3, width: 6, height: 6)
                             ctx.fill(Path(ellipseIn: dot), with: .color(.white))
 
-                            // Ломаная выноска к лейблу
-                            let off = zone.calloutOffset
-                            let lx = max(56, min(canvasSize.width - 56, (rect.midX + off.width) * canvasSize.width))
-                            let ly = max(18, min(canvasSize.height - 28, (rect.midY + off.height) * canvasSize.height))
-                            var leader = Path()
-                            leader.move(to: CGPoint(x: cx, y: cy))
-                            leader.addLine(to: CGPoint(x: cx + (lx - cx) * 0.5, y: ly))
-                            leader.addLine(to: CGPoint(x: lx, y: ly))
-                            ctx.stroke(leader, with: .color(col.opacity(0.85)), lineWidth: 1.1)
+                            // Ломаная выноска к лейблу (скрываем в режиме калибровки, чтобы не мешала таскать)
+                            if !store.isCalibrating {
+                                let off = zone.calloutOffset
+                                let lx = max(56, min(canvasSize.width - 56, (rect.midX + off.width) * canvasSize.width))
+                                let ly = max(18, min(canvasSize.height - 28, (rect.midY + off.height) * canvasSize.height))
+                                var leader = Path()
+                                leader.move(to: CGPoint(x: cx, y: cy))
+                                leader.addLine(to: CGPoint(x: cx + (lx - cx) * 0.5, y: ly))
+                                leader.addLine(to: CGPoint(x: lx, y: ly))
+                                ctx.stroke(leader, with: .color(col.opacity(0.85)), lineWidth: 1.1)
+                            }
                         }
                     }
 
-                    // Интерактивные плашки-лейблы (клик = тест удара по зоне)
-                    ForEach(DrumZoneID.allCases) { zone in
-                        let rect = zone.defaultRect
-                        let off = zone.calloutOffset
-                        let lx = max(56, min(size.width - 56, (rect.midX + off.width) * size.width))
-                        let ly = max(18, min(size.height - 28, (rect.midY + off.height) * size.height))
-                        let isFlashing = (store.elapsedSeconds - (store.lastHitTimePerZone[zone] ?? -10)) < 0.28
+                    // Интерактивные пэды (перетаскивание в режиме калибровки) или выносные лейблы
+                    if store.isCalibrating {
+                        ForEach(DrumZoneID.allCases) { zone in
+                            let rect = store.rect(for: zone)
+                            let cx = rect.midX * size.width
+                            let cy = rect.midY * size.height
+                            let pw = max(54, rect.width * size.width)
+                            let ph = max(32, rect.height * size.height)
+                            let isSelected = store.selectedCalibrationZone == zone
 
-                        Button(action: { store.triggerManualHit(zone: zone) }) {
-                            Text(zone.label)
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(isFlashing ? Color.black : zone.color)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(isFlashing ? zone.color : Color(red: 0.06, green: 0.08, blue: 0.11).opacity(0.92))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 2)
-                                        .stroke(zone.color, lineWidth: 1)
-                                )
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color.black.opacity(0.01))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(
+                                                isSelected ? Color.white : zone.color.opacity(0.75),
+                                                style: StrokeStyle(lineWidth: isSelected ? 2 : 1, dash: [4, 3])
+                                            )
+                                    )
+                                Text(zone.label)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.72))
+                                    .cornerRadius(3)
+                            }
+                            .frame(width: pw, height: ph)
+                            .position(x: cx, y: cy)
+                            .gesture(
+                                DragGesture(minimumDistance: 0, coordinateSpace: .named("hitmapSpace"))
+                                    .onChanged { value in
+                                        let nx = value.location.x / max(1, size.width)
+                                        let ny = value.location.y / max(1, size.height)
+                                        store.moveZone(zone, normalizedCenter: CGPoint(x: nx, y: ny))
+                                    }
+                            )
                         }
-                        .buttonStyle(.plain)
-                        .position(x: lx, y: ly)
+                    } else {
+                        ForEach(DrumZoneID.allCases) { zone in
+                            let rect = store.rect(for: zone)
+                            let off = zone.calloutOffset
+                            let lx = max(56, min(size.width - 56, (rect.midX + off.width) * size.width))
+                            let ly = max(18, min(size.height - 28, (rect.midY + off.height) * size.height))
+                            let isFlashing = (store.elapsedSeconds - (store.lastHitTimePerZone[zone] ?? -10)) < 0.28
+
+                            Button(action: { store.triggerManualHit(zone: zone) }) {
+                                Text(zone.label)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(isFlashing ? Color.black : zone.color)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(isFlashing ? zone.color : Color(red: 0.06, green: 0.08, blue: 0.11).opacity(0.92))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .stroke(zone.color, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .position(x: lx, y: ly)
+                        }
+                    }
+
+                    // Верхняя панель калибровки (видна только в режиме Calibrate)
+                    if store.isCalibrating {
+                        VStack {
+                            HStack(spacing: 8) {
+                                Text("КАЛИБРОВКА: \(store.selectedCalibrationZone.label)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(limeAccent)
+                                Spacer()
+                                Button("−") { store.scaleZone(store.selectedCalibrationZone, factor: 0.88) }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                Button("+") { store.scaleZone(store.selectedCalibrationZone, factor: 1.14) }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                Button("Сброс зон") { store.resetZonePositions() }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                Button("Готово") { store.isCalibrating = false }
+                                    .buttonStyle(.borderedProminent).controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.05, green: 0.07, blue: 0.10).opacity(0.92))
+                            Spacer()
+                        }
                     }
                 }
+                .coordinateSpace(name: "hitmapSpace")
             }
 
             CornerBadge(number: "02", title: "HIT MAP")
@@ -320,6 +390,13 @@ private struct DashboardPane: View {
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundStyle(mutedText)
                     .lineLimit(1)
+
+                Button(store.isCalibrating ? "Done" : "Calibrate") {
+                    store.isCalibrating.toggle()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(store.isCalibrating ? limeAccent : Color.gray.opacity(0.35))
+                .controlSize(.mini)
 
                 Button("Reset") { store.resetSession() }
                     .buttonStyle(.bordered)
