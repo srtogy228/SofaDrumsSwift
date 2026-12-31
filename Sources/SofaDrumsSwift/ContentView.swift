@@ -73,6 +73,7 @@ private struct PerformanceCameraPane: View {
 
 private struct HitMapCameraPane: View {
     @ObservedObject var store: DrumSessionStore
+    @State private var draggingZone: DrumZoneID?
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -152,6 +153,7 @@ private struct HitMapCameraPane: View {
 
                     // Интерактивные пэды (перетаскивание в режиме калибровки) или выносные лейблы
                     if store.isCalibrating {
+                        // Подписи зон поверх пэдов (без перехвата кликов)
                         ForEach(DrumZoneID.allCases) { zone in
                             let rect = store.rect(for: zone)
                             let cx = rect.midX * size.width
@@ -162,33 +164,44 @@ private struct HitMapCameraPane: View {
 
                             ZStack {
                                 RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color.black.opacity(0.01))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(
-                                                isSelected ? Color.white : zone.color.opacity(0.75),
-                                                style: StrokeStyle(lineWidth: isSelected ? 2 : 1, dash: [4, 3])
-                                            )
+                                    .stroke(
+                                        isSelected ? Color.white : zone.color.opacity(0.8),
+                                        style: StrokeStyle(lineWidth: isSelected ? 2 : 1, dash: [4, 3])
                                     )
                                 Text(zone.label)
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
-                                    .background(Color.black.opacity(0.72))
+                                    .background(Color.black.opacity(0.76))
                                     .cornerRadius(3)
                             }
                             .frame(width: pw, height: ph)
                             .position(x: cx, y: cy)
+                            .allowsHitTesting(false)
+                        }
+
+                        // Единый неподвижный слой перетаскивания (не срывает DragGesture на macOS)
+                        Color.clear
+                            .contentShape(Rectangle())
                             .gesture(
-                                DragGesture(minimumDistance: 0, coordinateSpace: .named("hitmapSpace"))
+                                DragGesture(minimumDistance: 0)
                                     .onChanged { value in
-                                        let nx = value.location.x / max(1, size.width)
-                                        let ny = value.location.y / max(1, size.height)
-                                        store.moveZone(zone, normalizedCenter: CGPoint(x: nx, y: ny))
+                                        let w = max(1.0, size.width)
+                                        let h = max(1.0, size.height)
+                                        if draggingZone == nil {
+                                            draggingZone = findClosestZone(at: value.startLocation, in: size)
+                                        }
+                                        if let z = draggingZone {
+                                            let nx = value.location.x / w
+                                            let ny = value.location.y / h
+                                            store.moveZone(z, normalizedCenter: CGPoint(x: nx, y: ny))
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        draggingZone = nil
                                     }
                             )
-                        }
                     } else {
                         ForEach(DrumZoneID.allCases) { zone in
                             let rect = store.rect(for: zone)
@@ -213,38 +226,52 @@ private struct HitMapCameraPane: View {
                             .position(x: lx, y: ly)
                         }
                     }
-
-                    // Верхняя панель калибровки (видна только в режиме Calibrate)
+                }
+                .overlay(alignment: .top) {
                     if store.isCalibrating {
-                        VStack {
-                            HStack(spacing: 8) {
-                                Text("КАЛИБРОВКА: \(store.selectedCalibrationZone.label)")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(limeAccent)
-                                Spacer()
-                                Button("−") { store.scaleZone(store.selectedCalibrationZone, factor: 0.88) }
-                                    .buttonStyle(.bordered).controlSize(.mini)
-                                Button("+") { store.scaleZone(store.selectedCalibrationZone, factor: 1.14) }
-                                    .buttonStyle(.bordered).controlSize(.mini)
-                                Button("Сброс зон") { store.resetZonePositions() }
-                                    .buttonStyle(.bordered).controlSize(.mini)
-                                Button("Готово") { store.isCalibrating = false }
-                                    .buttonStyle(.borderedProminent).controlSize(.mini)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color(red: 0.05, green: 0.07, blue: 0.10).opacity(0.92))
+                        HStack(spacing: 8) {
+                            Text("КАЛИБРОВКА: \(store.selectedCalibrationZone.label) (тяните пэд мышкой)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(limeAccent)
                             Spacer()
+                            Button("−") { store.scaleZone(store.selectedCalibrationZone, factor: 0.88) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("+") { store.scaleZone(store.selectedCalibrationZone, factor: 1.14) }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("Сброс зон") { store.resetZonePositions() }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("Готово") { store.isCalibrating = false }
+                                .buttonStyle(.borderedProminent).controlSize(.mini)
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.05, green: 0.07, blue: 0.10).opacity(0.92))
                     }
                 }
-                .coordinateSpace(name: "hitmapSpace")
             }
 
             CornerBadge(number: "02", title: "HIT MAP")
                 .padding(12)
         }
         .clipped()
+    }
+
+    private func findClosestZone(at point: CGPoint, in size: CGSize) -> DrumZoneID? {
+        var bestZone: DrumZoneID?
+        var bestDist = Double.greatestFiniteMagnitude
+        for zone in DrumZoneID.allCases {
+            let rect = store.rect(for: zone)
+            let cx = rect.midX * size.width
+            let cy = rect.midY * size.height
+            let dx = Double(point.x - cx)
+            let dy = Double(point.y - cy)
+            let d = hypot(dx, dy)
+            if d < bestDist {
+                bestDist = d
+                bestZone = zone
+            }
+        }
+        return bestZone
     }
 }
 
