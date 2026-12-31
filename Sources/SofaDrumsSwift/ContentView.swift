@@ -1,0 +1,493 @@
+import SwiftUI
+
+private let bgDark = Color(red: 0.04, green: 0.06, blue: 0.08)
+private let dividerColor = Color(red: 0.14, green: 0.18, blue: 0.22)
+private let limeAccent = Color(red: 0.72, green: 0.95, blue: 0.18)
+private let cyanAccent = Color(red: 0.30, green: 0.79, blue: 0.94)
+private let mutedText = Color(red: 0.52, green: 0.56, blue: 0.60)
+
+/// Главный Split-Screen интерфейс SOFA DRUMS (60% видео слева + 40% дашборд справа).
+struct ContentView: View {
+    @ObservedObject var store: DrumSessionStore
+
+    var body: some View {
+        GeometryReader { geo in
+            let leftW = geo.size.width * 0.60
+            let rightW = geo.size.width - leftW
+
+            HStack(spacing: 0) {
+                // Левая часть: 01 PERFORMANCE (сверху) + 02 HIT MAP (снизу)
+                VStack(spacing: 1) {
+                    PerformanceCameraPane(frame: store.currentFrame)
+                        .frame(width: leftW, height: geo.size.height * 0.50)
+
+                    HitMapCameraPane(store: store)
+                        .frame(width: leftW, height: geo.size.height * 0.50)
+                }
+                .background(Color.black)
+
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(width: 1)
+
+                // Правая часть: графитовый дашборд SOFA DRUMS
+                DashboardPane(store: store)
+                    .frame(width: max(360, rightW - 1), height: geo.size.height)
+            }
+        }
+        .background(bgDark)
+        .onAppear { store.start() }
+        .onDisappear { store.stop() }
+    }
+}
+
+// MARK: - 01 | PERFORMANCE
+
+private struct PerformanceCameraPane: View {
+    let frame: CGImage?
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let frame {
+                Image(decorative: frame, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+                    .clipped()
+            } else {
+                ZStack {
+                    Color(red: 0.08, green: 0.09, blue: 0.11)
+                    Text("Ожидание камеры MacBook...")
+                        .font(.system(size: 14, weight: .medium, design: .monospaced))
+                        .foregroundStyle(mutedText)
+                }
+            }
+
+            CornerBadge(number: "01", title: "PERFORMANCE")
+                .padding(12)
+        }
+        .clipped()
+    }
+}
+
+// MARK: - 02 | HIT MAP (голографический слой + 3D пэды + выноски)
+
+private struct HitMapCameraPane: View {
+    @ObservedObject var store: DrumSessionStore
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            GeometryReader { geo in
+                let size = geo.size
+                ZStack {
+                    // Голографическая сине-бирюзовая подложка живого видео
+                    if let frame = store.currentFrame {
+                        Image(decorative: frame, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                            .saturation(0.15)
+                            .contrast(1.25)
+                            .colorMultiply(Color(red: 0.18, green: 0.42, blue: 0.68))
+                    } else {
+                        Color(red: 0.05, green: 0.12, blue: 0.22)
+                    }
+
+                    // 3D голографические пэды и выносные линии
+                    Canvas { ctx, canvasSize in
+                        let now = store.elapsedSeconds
+                        for zone in DrumZoneID.allCases {
+                            let rect = zone.defaultRect
+                            let cx = rect.midX * canvasSize.width
+                            let cy = rect.midY * canvasSize.height
+                            let rx = max(24, rect.width * canvasSize.width * 0.46)
+                            let ry = max(13, rect.height * canvasSize.height * 0.34)
+                            let dt = now - (store.lastHitTimePerZone[zone] ?? -10)
+                            let flash = max(0.0, 1.0 - dt / 0.32)
+                            let col = zone.color
+
+                            if zone.isFootZone {
+                                var diamond = Path()
+                                diamond.move(to: CGPoint(x: cx, y: cy - ry))
+                                diamond.addLine(to: CGPoint(x: cx + rx, y: cy))
+                                diamond.addLine(to: CGPoint(x: cx, y: cy + ry))
+                                diamond.addLine(to: CGPoint(x: cx - rx, y: cy))
+                                diamond.closeSubpath()
+
+                                if flash > 0.05 {
+                                    ctx.fill(diamond, with: .color(col.opacity(0.45 * flash)))
+                                }
+                                ctx.stroke(diamond, with: .color(col), lineWidth: flash > 0.1 ? 3.2 : 1.8)
+                            } else {
+                                let oval = CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2)
+                                let inner = CGRect(x: cx - rx * 0.62, y: cy - ry * 0.62, width: rx * 1.24, height: ry * 1.24)
+                                if flash > 0.05 {
+                                    ctx.fill(Path(ellipseIn: oval), with: .color(col.opacity(0.50 * flash)))
+                                    ctx.fill(Path(ellipseIn: inner), with: .color(Color.white.opacity(0.45 * flash)))
+                                }
+                                ctx.stroke(Path(ellipseIn: oval), with: .color(col), lineWidth: flash > 0.1 ? 3.2 : 2.0)
+                                ctx.stroke(Path(ellipseIn: inner), with: .color(col.opacity(0.75)), lineWidth: 1.0)
+                            }
+
+                            // Центральная точка пэда
+                            let dot = CGRect(x: cx - 3, y: cy - 3, width: 6, height: 6)
+                            ctx.fill(Path(ellipseIn: dot), with: .color(.white))
+
+                            // Ломаная выноска к лейблу
+                            let off = zone.calloutOffset
+                            let lx = max(56, min(canvasSize.width - 56, (rect.midX + off.width) * canvasSize.width))
+                            let ly = max(18, min(canvasSize.height - 28, (rect.midY + off.height) * canvasSize.height))
+                            var leader = Path()
+                            leader.move(to: CGPoint(x: cx, y: cy))
+                            leader.addLine(to: CGPoint(x: cx + (lx - cx) * 0.5, y: ly))
+                            leader.addLine(to: CGPoint(x: lx, y: ly))
+                            ctx.stroke(leader, with: .color(col.opacity(0.85)), lineWidth: 1.1)
+                        }
+                    }
+
+                    // Интерактивные плашки-лейблы (клик = тест удара по зоне)
+                    ForEach(DrumZoneID.allCases) { zone in
+                        let rect = zone.defaultRect
+                        let off = zone.calloutOffset
+                        let lx = max(56, min(size.width - 56, (rect.midX + off.width) * size.width))
+                        let ly = max(18, min(size.height - 28, (rect.midY + off.height) * size.height))
+                        let isFlashing = (store.elapsedSeconds - (store.lastHitTimePerZone[zone] ?? -10)) < 0.28
+
+                        Button(action: { store.triggerManualHit(zone: zone) }) {
+                            Text(zone.label)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(isFlashing ? Color.black : zone.color)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(isFlashing ? zone.color : Color(red: 0.06, green: 0.08, blue: 0.11).opacity(0.92))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .stroke(zone.color, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .position(x: lx, y: ly)
+                    }
+                }
+            }
+
+            CornerBadge(number: "02", title: "HIT MAP")
+                .padding(12)
+        }
+        .clipped()
+    }
+}
+
+private struct CornerBadge: View {
+    let number: String
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(number)
+                .foregroundStyle(limeAccent)
+            Text("|")
+                .foregroundStyle(mutedText)
+            Text(title)
+                .foregroundStyle(.white)
+        }
+        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.88))
+        .overlay(RoundedRectangle(cornerRadius: 2).stroke(dividerColor, lineWidth: 1))
+    }
+}
+
+// MARK: - Правый дашборд SOFA DRUMS
+
+private struct DashboardPane: View {
+    @ObservedObject var store: DrumSessionStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Шапка: логотип + SOFA DRUMS | METAL / TAKE 02
+            HStack(alignment: .center) {
+                HStack(spacing: 10) {
+                    EqualizerLogo()
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("SOFA DRUMS")
+                            .font(.system(size: 22, weight: .black, design: .rounded))
+                            .foregroundStyle(.white)
+                        Text("SWIFT NATIVE • AUDIO-GATED")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(mutedText)
+                    }
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(store.presetName)
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundStyle(limeAccent)
+                    Text(store.takeName)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(mutedText)
+                }
+            }
+
+            Divider().background(dividerColor)
+
+            // 2. Счётчик HITS + ELAPSED
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("HITS")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(mutedText)
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(String(format: "%03d", store.totalHits))
+                            .font(.system(size: 32, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                        Text("/ \(store.targetHits)")
+                            .font(.system(size: 14, weight: .medium, design: .monospaced))
+                            .foregroundStyle(mutedText)
+                    }
+                    GeometryReader { pb in
+                        let ratio = min(1.0, Double(store.totalHits) / Double(max(1, store.targetHits)))
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(dividerColor).frame(height: 3)
+                            Capsule().fill(limeAccent).frame(width: max(6, pb.size.width * ratio), height: 3)
+                        }
+                    }
+                    .frame(height: 4)
+                    .frame(maxWidth: 165)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("ELAPSED")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(mutedText)
+                    Text(formatElapsed(store.elapsedSeconds))
+                        .font(.system(size: 28, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+            }
+
+            // 3. Волновая форма событий вокруг NOW (-1.0 s .. +1.0 s)
+            WaveformTimelineView(events: store.recentEvents, now: store.elapsedSeconds)
+                .frame(height: 112)
+
+            Divider().background(dividerColor)
+
+            // 4. Таблица 9 инструментов
+            HStack {
+                Text("INSTRUMENT").frame(maxWidth: .infinity, alignment: .leading)
+                Text("HIT HISTORY").frame(width: 112, alignment: .leading)
+                Text("MIDI VELOCITY").frame(width: 130, alignment: .trailing)
+            }
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(mutedText)
+
+            VStack(spacing: 2) {
+                ForEach(DrumZoneID.allCases) { zone in
+                    InstrumentRow(
+                        zone: zone,
+                        velocity: store.lastVelocityPerZone[zone] ?? 0,
+                        history: store.zoneHistory[zone] ?? [],
+                        now: store.elapsedSeconds,
+                        isActive: store.lastActiveZone == zone,
+                        onTap: { store.triggerManualHit(zone: zone) }
+                    )
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // 5. Компактная панель настроек (GarageBand MIDI-only + порог микрофона + Reset)
+            HStack(spacing: 10) {
+                Toggle("MIDI-only", isOn: $store.muteBuiltInAudio)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white)
+
+                HStack(spacing: 4) {
+                    Text("MIC")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(mutedText)
+                    Slider(value: $store.micThreshold, in: 0.02...0.25)
+                        .controlSize(.mini)
+                        .frame(width: 78)
+                }
+
+                Spacer()
+
+                Text(store.statusText)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(mutedText)
+                    .lineLimit(1)
+
+                Button("Reset") { store.resetSession() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            }
+        }
+        .padding(18)
+        .background(bgDark)
+    }
+
+    private func formatElapsed(_ seconds: TimeInterval) -> String {
+        let mins = Int(seconds) / 60
+        let secs = seconds - Double(mins * 60)
+        return String(format: "%02d:%05.2f", mins, secs)
+    }
+}
+
+private struct EqualizerLogo: View {
+    private let heights: [CGFloat] = [10, 20, 28, 17, 11]
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<heights.count, id: \.self) { idx in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(limeAccent)
+                    .frame(width: 3.5, height: heights[idx])
+                    .rotationEffect(.degrees(10))
+            }
+        }
+    }
+}
+
+private struct WaveformTimelineView: View {
+    let events: [DrumHitEvent]
+    let now: TimeInterval
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Canvas { ctx, size in
+                let midY = size.height * 0.50
+                let midX = size.width * 0.50
+                let halfW = size.width * 0.48
+
+                var axis = Path()
+                axis.move(to: CGPoint(x: 0, y: midY))
+                axis.addLine(to: CGPoint(x: size.width, y: midY))
+                ctx.stroke(axis, with: .color(dividerColor), lineWidth: 1)
+
+                for ev in events {
+                    let dt = ev.timestamp - now
+                    guard dt >= -1.0 && dt <= 0.15 else { continue }
+                    let px = midX + dt * halfW
+                    let amp = max(9.0, (Double(ev.velocity) / 127.0) * (size.height * 0.42))
+                    let tailW = max(24.0, halfW * 0.24)
+                    let isNow = abs(dt) < 0.10
+                    let col = isNow ? limeAccent : cyanAccent
+
+                    var wave = Path()
+                    var topPts: [CGPoint] = []
+                    var botPts: [CGPoint] = []
+                    let steps = 12
+                    for s in 0...steps {
+                        let frac = Double(s) / Double(steps)
+                        let sx = min(size.width, px + frac * tailW)
+                        let env = amp * exp(-frac * 3.0) * (0.72 + 0.28 * abs(sin(frac * 9.0)))
+                        topPts.append(CGPoint(x: sx, y: midY - env))
+                        botPts.append(CGPoint(x: sx, y: midY + env))
+                    }
+                    if let first = topPts.first {
+                        wave.move(to: first)
+                        for p in topPts.dropFirst() { wave.addLine(to: p) }
+                        for p in botPts.reversed() { wave.addLine(to: p) }
+                        wave.closeSubpath()
+                        ctx.fill(wave, with: .color(col.opacity(isNow ? 0.88 : 0.65)))
+                    }
+                }
+
+                // Линия NOW в центре
+                var nowLine = Path()
+                nowLine.move(to: CGPoint(x: midX, y: 4))
+                nowLine.addLine(to: CGPoint(x: midX, y: size.height - 4))
+                ctx.stroke(nowLine, with: .color(.white), lineWidth: 1.8)
+                ctx.fill(Path(ellipseIn: CGRect(x: midX - 3, y: 2, width: 6, height: 6)), with: .color(.white))
+                ctx.fill(Path(ellipseIn: CGRect(x: midX - 3, y: size.height - 8, width: 6, height: 6)), with: .color(.white))
+            }
+
+            HStack {
+                Text("-1.0 s")
+                Spacer()
+                Text("-0.5 s")
+                Spacer()
+                Text("NOW").foregroundStyle(.white)
+                Spacer()
+                Text("+0.5 s")
+                Spacer()
+                Text("+1.0 s")
+            }
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(mutedText)
+        }
+    }
+}
+
+private struct InstrumentRow: View {
+    let zone: DrumZoneID
+    let velocity: Int
+    let history: [(TimeInterval, Int)]
+    let now: TimeInterval
+    let isActive: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Rectangle()
+                    .fill(isActive ? zone.color : Color.clear)
+                    .frame(width: 3, height: 24)
+
+                Circle()
+                    .stroke(zone.color, lineWidth: 1.6)
+                    .frame(width: 12, height: 12)
+
+                Text(zone.label)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(zone.color)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                // HIT HISTORY (окно 4 сек)
+                Canvas { ctx, size in
+                    let midY = size.height * 0.5
+                    var line = Path()
+                    line.move(to: CGPoint(x: 0, y: midY))
+                    line.addLine(to: CGPoint(x: size.width, y: midY))
+                    ctx.stroke(line, with: .color(dividerColor), lineWidth: 1)
+
+                    for (ts, vel) in history {
+                        let age = now - ts
+                        guard age >= 0 && age <= 4.0 else { continue }
+                        let hx = size.width - (age / 4.0) * size.width
+                        let tickH = max(3.0, (Double(vel) / 127.0) * (size.height * 0.45))
+                        var tick = Path()
+                        tick.move(to: CGPoint(x: hx, y: midY - tickH))
+                        tick.addLine(to: CGPoint(x: hx, y: midY + tickH))
+                        ctx.stroke(tick, with: .color(zone.color), lineWidth: 1.8)
+                    }
+                }
+                .frame(width: 108, height: 22)
+
+                // MIDI VELOCITY: 12 LED-сегментов + число
+                HStack(spacing: 2.5) {
+                    let lit = velocity > 0 ? Int(round((Double(velocity) / 127.0) * 12.0)) : 0
+                    ForEach(0..<12, id: \.self) { seg in
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(seg < lit ? zone.color : Color(red: 0.16, green: 0.18, blue: 0.21))
+                            .frame(width: 4.5, height: 13)
+                    }
+                }
+
+                Text(velocity > 0 ? String(format: "%03d", velocity) : "-")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(velocity > 0 ? .white : mutedText)
+                    .frame(width: 30, alignment: .trailing)
+            }
+            .padding(.vertical, 3)
+            .padding(.trailing, 4)
+            .background(isActive ? zone.color.opacity(0.11) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}

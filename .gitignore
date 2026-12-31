@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+SofaDrumsSwift.app/
+.DS_Store

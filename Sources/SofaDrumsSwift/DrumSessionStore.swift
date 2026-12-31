@@ -1,0 +1,154 @@
+import AVFoundation
+import Combine
+import Foundation
+import SwiftUI
+
+/// Главный менеджер состояния сессии SofaDrumsSwift (MVVM / @MainActor).
+@MainActor
+final class DrumSessionStore: ObservableObject {
+    @Published var currentFrame: CGImage?
+    @Published var totalHits: Int = 0
+    @Published var targetHits: Int = 524
+    @Published var elapsedSeconds: TimeInterval = 0
+    @Published var recentEvents: [DrumHitEvent] = []
+    @Published var lastVelocityPerZone: [DrumZoneID: Int] = [:]
+    @Published var lastHitTimePerZone: [DrumZoneID: TimeInterval] = [:]
+    @Published var zoneHistory: [DrumZoneID: [(TimeInterval, Int)]] = [:]
+    @Published var lastActiveZone: DrumZoneID?
+
+    @Published var presetName: String = "METAL"
+    @Published var takeName: String = "TAKE 02"
+    @Published var muteBuiltInAudio: Bool = false {
+        didSet { audioEngine.muteBuiltInAudio = muteBuiltInAudio }
+    }
+    @Published var micThreshold: Double = 0.06 {
+        didSet { audioEngine.transientThreshold = Float(micThreshold) }
+    }
+    @Published var statusText: String = "Запуск камеры и микрофона..."
+
+    private let camera = CameraMotionEngine()
+    private let audioEngine = DrumAudioEngine()
+    private let midiOut = CoreMidiOut(portName: "SofaDrumsSwift Out")
+
+    private var startUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var timer: Timer?
+    private var lastZoneTriggerUptime: [DrumZoneID: TimeInterval] = [:]
+    private let zoneCooldown: TimeInterval = 0.095
+
+    init() {
+        for zone in DrumZoneID.allCases {
+            lastVelocityPerZone[zone] = 0
+            lastHitTimePerZone[zone] = -10.0
+            zoneHistory[zone] = []
+        }
+    }
+
+    func start() {
+        startUptime = ProcessInfo.processInfo.systemUptime
+
+        camera.onFrame = { [weak self] cgImage in
+            Task { @MainActor [weak self] in
+                self?.currentFrame = cgImage
+            }
+        }
+
+        audioEngine.transientThreshold = Float(micThreshold)
+        audioEngine.onPhysicalTransient = { [weak self] audioPeak in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                self?.handlePhysicalTransient(audioPeak: audioPeak)
+            }
+        }
+
+        requestPermissionsAndStart()
+
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.elapsedSeconds = ProcessInfo.processInfo.systemUptime - self.startUptime
+            }
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        camera.stop()
+        audioEngine.stop()
+    }
+
+    func resetSession() {
+        startUptime = ProcessInfo.processInfo.systemUptime
+        elapsedSeconds = 0
+        totalHits = 0
+        recentEvents.removeAll()
+        lastActiveZone = nil
+        for zone in DrumZoneID.allCases {
+            lastVelocityPerZone[zone] = 0
+            lastHitTimePerZone[zone] = -10.0
+            zoneHistory[zone] = []
+        }
+    }
+
+    /// Ручной тест любой из 9 зон (клавиши 1..9 или клик по пэду).
+    func triggerManualHit(zone: DrumZoneID, velocity: Int = 106) {
+        let now = ProcessInfo.processInfo.systemUptime - startUptime
+        emitHit(zone: zone, velocity: velocity, now: now, source: "manual")
+    }
+
+    private func requestPermissionsAndStart() {
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] camGranted in
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] micGranted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if camGranted { self.camera.start() }
+                    self.audioEngine.start()
+                    let camLabel = camGranted ? "CAM ON" : "CAM OFF"
+                    let micLabel = (micGranted && self.audioEngine.isMicrophoneActive) ? "MIC ON" : "MIC OFF"
+                    let midiLabel = self.midiOut.isReady ? "CoreMIDI ON" : "MIDI OFF"
+                    self.statusText = "\(camLabel) • \(micLabel) • \(midiLabel)"
+                }
+            }
+        }
+    }
+
+    private func handlePhysicalTransient(audioPeak: Float) {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard let (zone, motionEnergy) = camera.pickActiveZone(minEnergy: 0.014) else {
+            return
+        }
+        if let prev = lastZoneTriggerUptime[zone], (uptime - prev) < zoneCooldown {
+            return
+        }
+        lastZoneTriggerUptime[zone] = uptime
+
+        let normAudio = Double(max(0, min(1, audioPeak)))
+        let normMotion = min(1.0, motionEnergy / 0.25)
+        let combined = 0.72 * normAudio + 0.28 * normMotion
+        let velocity = max(1, min(127, Int(round(1.0 + pow(combined, 0.85) * 126.0))))
+        let now = uptime - startUptime
+        emitHit(zone: zone, velocity: velocity, now: now, source: "physical_hybrid")
+    }
+
+    private func emitHit(zone: DrumZoneID, velocity: Int, now: TimeInterval, source: String) {
+        audioEngine.trigger(zone: zone, velocity: velocity)
+        midiOut.sendHit(note: zone.midiNote, velocity: velocity)
+
+        let event = DrumHitEvent(timestamp: now, zone: zone, velocity: velocity, source: source)
+        totalHits += 1
+        lastActiveZone = zone
+        lastVelocityPerZone[zone] = velocity
+        lastHitTimePerZone[zone] = now
+
+        recentEvents.append(event)
+        if recentEvents.count > 160 {
+            recentEvents.removeFirst(recentEvents.count - 160)
+        }
+
+        var hist = zoneHistory[zone] ?? []
+        hist.append((now, velocity))
+        if hist.count > 24 { hist.removeFirst(hist.count - 24) }
+        zoneHistory[zone] = hist
+    }
+}
