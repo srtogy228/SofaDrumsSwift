@@ -209,7 +209,7 @@ private struct HitMapCameraPane: View {
                             .allowsHitTesting(false)
                         }
 
-                        // Нативный AppKit-перехватчик мыши (не срывается при 30/60 FPS перерисовках SwiftUI)
+                        // Нативный AppKit-перехватчик мыши и жестов трекпада (drag + pinch-to-resize + two-finger rotate)
                         PadDragOverlay(
                             onStartDrag: { pt, viewSize in
                                 findClosestZone(at: pt, in: viewSize)
@@ -219,9 +219,15 @@ private struct HitMapCameraPane: View {
                                 let ny = pt.y / max(1.0, viewSize.height)
                                 store.moveZone(zone, normalizedCenter: CGPoint(x: nx, y: ny))
                             },
-                            onScrollScale: { deltaY in
-                                let factor = deltaY > 0 ? 1.05 : 0.95
+                            onPinchScale: { magnification, pt, viewSize in
+                                if let hovered = findClosestZone(at: pt, in: viewSize) {
+                                    store.selectedCalibrationZone = hovered
+                                }
+                                let factor = max(0.85, min(1.15, 1.0 + Double(magnification)))
                                 store.scaleZone(store.selectedCalibrationZone, factor: factor)
+                            },
+                            onRotateGesture: { deltaDeg in
+                                store.rotateZone(store.selectedCalibrationZone, deltaDeg: deltaDeg)
                             }
                         )
                     } else {
@@ -316,31 +322,35 @@ private struct HitMapCameraPane: View {
     }
 }
 
-/// Нативный AppKit-слой перетаскивания пэдов (mouseDown / mouseDragged / mouseUp / scrollWheel).
+/// Нативный AppKit-слой перетаскивания и трекпад-жестов (drag, pinch magnify, rotate).
 private struct PadDragOverlay: NSViewRepresentable {
     let onStartDrag: (CGPoint, CGSize) -> DrumZoneID?
     let onDrag: (DrumZoneID, CGPoint, CGSize) -> Void
-    let onScrollScale: (CGFloat) -> Void
+    let onPinchScale: (CGFloat, CGPoint, CGSize) -> Void
+    let onRotateGesture: (Double) -> Void
 
     func makeNSView(context: Context) -> DragCatcherNSView {
         let view = DragCatcherNSView()
         view.onStartDrag = onStartDrag
         view.onDrag = onDrag
-        view.onScrollScale = onScrollScale
+        view.onPinchScale = onPinchScale
+        view.onRotateGesture = onRotateGesture
         return view
     }
 
     func updateNSView(_ nsView: DragCatcherNSView, context: Context) {
         nsView.onStartDrag = onStartDrag
         nsView.onDrag = onDrag
-        nsView.onScrollScale = onScrollScale
+        nsView.onPinchScale = onPinchScale
+        nsView.onRotateGesture = onRotateGesture
     }
 }
 
 private final class DragCatcherNSView: NSView {
     var onStartDrag: ((CGPoint, CGSize) -> DrumZoneID?)?
     var onDrag: ((DrumZoneID, CGPoint, CGSize) -> Void)?
-    var onScrollScale: ((CGFloat) -> Void)?
+    var onPinchScale: ((CGFloat, CGPoint, CGSize) -> Void)?
+    var onRotateGesture: ((Double) -> Void)?
     private var activeZone: DrumZoneID?
 
     override var isFlipped: Bool { true }
@@ -364,10 +374,15 @@ private final class DragCatcherNSView: NSView {
         activeZone = nil
     }
 
-    override func scrollWheel(with event: NSEvent) {
-        if abs(event.scrollingDeltaY) > 0.2 {
-            onScrollScale?(event.scrollingDeltaY)
-        }
+    /// Развод / свод двух пальцев на трекпаде MacBook — плавное изменение размера пэда.
+    override func magnify(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        onPinchScale?(event.magnification, pt, bounds.size)
+    }
+
+    /// Поворот двумя пальцами на трекпаде — наклон пэда.
+    override func rotate(with event: NSEvent) {
+        onRotateGesture?(-Double(event.rotation))
     }
 }
 
