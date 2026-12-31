@@ -1,4 +1,5 @@
 .build/
 .swiftpm/
 SofaDrumsSwift.app/
+*.zip
 .DS_Store
