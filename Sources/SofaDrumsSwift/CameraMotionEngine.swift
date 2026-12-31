@@ -12,7 +12,11 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private let gridH = 90
     private var prevLuma: [UInt8] = []
     private var zoneEnergies: [DrumZoneID: Double] = [:]
+    private var lastKnownZone: DrumZoneID?
+    private var lastKnownZoneUptime: TimeInterval = 0
     private let energyLock = NSLock()
+    private let previewQueue = DispatchQueue(label: "com.srtogy228.sofadrums.preview", qos: .userInitiated)
+    private var isRenderingPreview = false
 
     private var zoneRects: [DrumZoneID: CGRect] = Dictionary(
         uniqueKeysWithValues: DrumZoneID.allCases.map { ($0, $0.defaultRect) }
@@ -44,10 +48,13 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
-    /// Возвращает зону с максимальным локальным движением в момент физического стука.
-    func pickActiveZone(minEnergy: Double = 0.015) -> (DrumZoneID, Double)? {
+    /// Возвращает зону с максимальным движением (или последнюю активную зону за 400 мс, чтобы не пропускать первый стук).
+    func pickActiveZone(minEnergy: Double = 0.008) -> (DrumZoneID, Double)? {
+        let now = ProcessInfo.processInfo.systemUptime
         energyLock.lock()
         let snapshot = zoneEnergies
+        let cachedZone = lastKnownZone
+        let cachedAge = now - lastKnownZoneUptime
         energyLock.unlock()
 
         var bestZone: DrumZoneID?
@@ -58,6 +65,9 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
         if let z = bestZone {
             return (z, bestVal)
+        }
+        if let cz = cachedZone, cachedAge <= 0.40 {
+            return (cz, minEnergy)
         }
         return nil
     }
@@ -97,13 +107,22 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        // 1. Обновляем карту локального движения по 9 зонам (с зеркальным отражением по X)
+        // 1. Сначала мгновенно обновляем карту движения (< 0.3 мс, не блокируется рендером превью!)
         updateMotionGrid(from: pixelBuffer)
 
-        // 2. Создаём зеркальный CGImage для 60 FPS отображения в SwiftUI
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer).oriented(.upMirrored)
-        if let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) {
-            onFrame?(cgImage)
+        // 2. Рендер CGImage для SwiftUI выносим в отдельную очередь (если занята — кадр превью пропускаем, а движение уже учтено)
+        if !isRenderingPreview {
+            isRenderingPreview = true
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer).oriented(.upMirrored)
+            previewQueue.async { [weak self] in
+                guard let self else { return }
+                if let cgImage = self.ciContext.createCGImage(ciImage, from: ciImage.extent) {
+                    self.onFrame?(cgImage)
+                }
+                self.queue.async { [weak self] in
+                    self?.isRenderingPreview = false
+                }
+            }
         }
     }
 
@@ -153,18 +172,28 @@ final class CameraMotionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                         for x in x0...x1 {
                             let idx = baseIdx + x
                             let diff = abs(Int(currentLuma[idx]) - Int(prevLuma[idx]))
-                            if diff > 18 { active += 1 }
+                            if diff > 12 { active += 1 }
                             total += 1
                         }
                     }
                 }
                 let instant = total > 0 ? Double(active) / Double(total) : 0.0
                 let prev = zoneEnergies[zone] ?? 0.0
-                // Короткое удержание пика (~2 кадра) для синхронизации с аудио-транзиентом
-                newEnergies[zone] = max(instant, prev * 0.55)
+                // Держим пик движения ~3 кадра для синхронизации с мгновенным аудио-транзиентом
+                newEnergies[zone] = max(instant, prev * 0.78)
+            }
+            var topZone: DrumZoneID?
+            var topVal = 0.012
+            for (z, v) in newEnergies where v > topVal {
+                topVal = v
+                topZone = z
             }
             energyLock.lock()
             zoneEnergies = newEnergies
+            if let tz = topZone {
+                lastKnownZone = tz
+                lastKnownZoneUptime = ProcessInfo.processInfo.systemUptime
+            }
             energyLock.unlock()
         }
         prevLuma = currentLuma

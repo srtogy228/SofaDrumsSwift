@@ -137,7 +137,7 @@ final class DrumSessionStore: ObservableObject {
 
         audioEngine.onPhysicalTransientRealtime = { [weak self] audioPeak in
             let uptime = ProcessInfo.processInfo.systemUptime
-            guard let (zone, motionEnergy) = camRef.pickActiveZone(minEnergy: 0.014) else {
+            guard let (zone, motionEnergy) = camRef.pickActiveZone(minEnergy: 0.008) else {
                 return
             }
 

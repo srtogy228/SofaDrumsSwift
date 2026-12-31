@@ -3,9 +3,9 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 
-/// Сверхнизколатентный аудиодвижок на AVAudioSinkNode + AVAudioSourceNode:
-/// - Микрофон читается напрямую из real-time CoreAudio callback (без 100 мс задержки installTap).
-/// - Барабаны микшируются напрямую в real-time AVAudioSourceNode (без задержки AVAudioPlayerNode).
+/// Двухдвижковый сверхнизколатентный аудиодвижок:
+/// 1) outputEngine (AVAudioSourceNode) — независимый вывод без Aggregate Device (~2.7 мс).
+/// 2) inputEngine (AVAudioSinkNode) — независимый захват микрофона для мгновенного детектора удара.
 final class DrumAudioEngine {
     private struct ActiveVoice {
         let zoneIndex: Int
@@ -13,11 +13,11 @@ final class DrumAudioEngine {
         let gain: Float
     }
 
-    private let engine = AVAudioEngine()
+    private let outputEngine = AVAudioEngine()
+    private let inputEngine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
     private var sinkNode: AVAudioSinkNode?
 
-    // Плоский массив сэмплов по индексу зоны (0..8) для быстрого доступа без словарей в audio-потоке
     private var sampleTables: [[Float]] = []
     private var activeVoices: [ActiveVoice] = []
     private let voiceLock = NSLock()
@@ -26,14 +26,16 @@ final class DrumAudioEngine {
     private var renderSampleRate: Double = 44100.0
 
     var muteBuiltInAudio = false
-    var transientThreshold: Float = 0.06
-    /// Вызывается прямо в real-time аудио-потоке при физическом стуке (для мгновенного триггера).
+    var transientThreshold: Float = 0.055
+    /// Вызывается прямо в real-time аудио-потоке микрофона при физическом стуке.
     var onPhysicalTransientRealtime: ((Float) -> Void)?
 
     private var noiseFloor: Float = 0.008
     private var prevRMS: Float = 0.0
     private var lastTriggerTime: TimeInterval = 0
-    private let refractorySeconds: TimeInterval = 0.048
+    private var lastSpeakerOutputTime: TimeInterval = 0
+    private let refractorySeconds: TimeInterval = 0.055
+    private let speakerEchoGuardSeconds: TimeInterval = 0.095
     private let micLock = NSLock()
 
     private(set) var isMicrophoneActive = false
@@ -41,16 +43,15 @@ final class DrumAudioEngine {
     private(set) var estimatedLatencyMs: Double = 3.0
 
     init() {
-        let hwRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let hwRate = outputEngine.outputNode.outputFormat(forBus: 0).sampleRate
         renderSampleRate = hwRate > 0 ? hwRate : 44100.0
         synthesizeAllBuffers(sampleRate: renderSampleRate)
-        setupGraph()
+        setupOutputGraph()
     }
 
-    private func setupGraph() {
+    private func setupOutputGraph() {
         let outFormat = AVAudioFormat(standardFormatWithSampleRate: renderSampleRate, channels: 1)!
 
-        // 1. Real-time полифонический микшер (AVAudioSourceNode) — 0 мс задержки планировщика
         let src = AVAudioSourceNode(format: outFormat) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
             guard let self else { return noErr }
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
@@ -58,10 +59,7 @@ final class DrumAudioEngine {
             let nFrames = Int(frameCount)
 
             for i in 0..<nFrames { outBuf[i] = 0 }
-
-            if self.muteBuiltInAudio {
-                return noErr
-            }
+            if self.muteBuiltInAudio { return noErr }
 
             self.voiceLock.lock()
             var idx = 0
@@ -87,54 +85,55 @@ final class DrumAudioEngine {
             }
             self.voiceLock.unlock()
 
-            // Мягкое ограничение (soft clip) против клиппинга
             for i in 0..<nFrames {
                 outBuf[i] = tanhf(outBuf[i])
             }
             return noErr
         }
         sourceNode = src
-        engine.attach(src)
-        engine.connect(src, to: engine.mainMixerNode, format: outFormat)
-        engine.mainMixerNode.outputVolume = 0.95
+        outputEngine.attach(src)
+        outputEngine.connect(src, to: outputEngine.mainMixerNode, format: outFormat)
+        outputEngine.mainMixerNode.outputVolume = 0.95
     }
 
-    private func configureLowLatencyIOBuffer(frames: UInt32 = 128) {
-        // Просим CoreAudio минимальный буфер 128 сэмплов (~2.7 мс @ 48 кГц) на устройстве вывода и ввода
-        for au in [engine.outputNode.audioUnit, engine.inputNode.audioUnit] {
-            guard let audioUnit = au else { continue }
-            var deviceID = AudioDeviceID(0)
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            let status = AudioUnitGetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &deviceID,
-                &size
-            )
-            if status == noErr && deviceID != 0 {
-                var targetFrames = frames
-                var propAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyBufferFrameSize,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                AudioObjectSetPropertyData(
-                    deviceID,
-                    &propAddr,
-                    0,
-                    nil,
-                    UInt32(MemoryLayout<UInt32>.size),
-                    &targetFrames
-                )
-            }
-        }
-        estimatedLatencyMs = (Double(frames) / renderSampleRate) * 1000.0
+    private func setDeviceBufferSize(audioUnit: AudioUnit?, frames: UInt32) -> UInt32 {
+        guard let audioUnit else { return frames }
+        var deviceID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioUnitGetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            &size
+        )
+        guard status == noErr && deviceID != 0 else { return frames }
+
+        var targetFrames = frames
+        var propAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectSetPropertyData(
+            deviceID,
+            &propAddr,
+            0,
+            nil,
+            UInt32(MemoryLayout<UInt32>.size),
+            &targetFrames
+        )
+
+        // Читаем фактический размер буфера, который принял CoreAudio
+        var actualFrames = frames
+        var actualSize = UInt32(MemoryLayout<UInt32>.size)
+        AudioObjectGetPropertyData(deviceID, &propAddr, 0, nil, &actualSize, &actualFrames)
+        return actualFrames
     }
 
-    private func attachRealtimeMicSink() {
-        let inputNode = engine.inputNode
+    private func startInputEngine() {
+        let inputNode = inputEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
             isMicrophoneActive = false
@@ -142,11 +141,10 @@ final class DrumAudioEngine {
         }
 
         if let existing = sinkNode {
-            engine.detach(existing)
+            inputEngine.detach(existing)
             sinkNode = nil
         }
 
-        // AVAudioSinkNode получает реальные 128-сэмпловые буферы CoreAudio (~2.7 мс вместо 100 мс у installTap!)
         let sink = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList -> OSStatus in
             guard let self else { return noErr }
             let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
@@ -155,36 +153,38 @@ final class DrumAudioEngine {
             return noErr
         }
         sinkNode = sink
-        engine.attach(sink)
-        engine.connect(inputNode, to: sink, format: inputFormat)
-        isMicrophoneActive = true
-    }
+        inputEngine.attach(sink)
+        inputEngine.connect(inputNode, to: sink, format: inputFormat)
 
-    func start() {
-        attachRealtimeMicSink()
-        configureLowLatencyIOBuffer(frames: 128)
-        engine.prepare()
+        _ = setDeviceBufferSize(audioUnit: inputNode.audioUnit, frames: 64)
+        inputEngine.prepare()
         do {
-            try engine.start()
-            isAudioOutputActive = true
+            try inputEngine.start()
+            isMicrophoneActive = true
         } catch {
-            // Если микрофон не дал стартовать графу — запускаем хотя бы вывод
-            if let existing = sinkNode {
-                engine.detach(existing)
-                sinkNode = nil
-                isMicrophoneActive = false
-            }
-            do {
-                try engine.start()
-                isAudioOutputActive = true
-            } catch {
-                isAudioOutputActive = false
-            }
+            isMicrophoneActive = false
         }
     }
 
+    func start() {
+        // 1. Запускаем полностью независимый вывод звука (без Aggregate Device)
+        let actualOutFrames = setDeviceBufferSize(audioUnit: outputEngine.outputNode.audioUnit, frames: 128)
+        estimatedLatencyMs = (Double(actualOutFrames) / renderSampleRate) * 1000.0
+        outputEngine.prepare()
+        do {
+            try outputEngine.start()
+            isAudioOutputActive = true
+        } catch {
+            isAudioOutputActive = false
+        }
+
+        // 2. Запускаем независимый захват микрофона
+        startInputEngine()
+    }
+
     func stop() {
-        engine.stop()
+        inputEngine.stop()
+        outputEngine.stop()
         voiceLock.lock()
         activeVoices.removeAll()
         voiceLock.unlock()
@@ -211,9 +211,14 @@ final class DrumAudioEngine {
         if rms < transientThreshold {
             noiseFloor = 0.92 * noiseFloor + 0.08 * rms
         }
-        let aboveAbs = peak >= transientThreshold || rms >= transientThreshold * 0.65
-        let aboveFloor = rms >= max(noiseFloor * 2.2, 0.015)
-        let rising = flux >= transientThreshold * 0.22
+
+        // Если динамики Mac только что сыграли барабан, временно повышаем порог против эха
+        let inEchoWindow = (!muteBuiltInAudio) && ((now - lastSpeakerOutputTime) < speakerEchoGuardSeconds)
+        let effectiveThreshold = inEchoWindow ? max(transientThreshold * 2.6, 0.24) : transientThreshold
+
+        let aboveAbs = peak >= effectiveThreshold || rms >= effectiveThreshold * 0.65
+        let aboveFloor = rms >= max(noiseFloor * 2.0, 0.012)
+        let rising = flux >= effectiveThreshold * 0.18
         let cooldownOK = (now - lastTriggerTime) >= refractorySeconds
 
         var triggeredPeak: Float?
@@ -228,12 +233,16 @@ final class DrumAudioEngine {
         }
     }
 
-    /// Мгновенно ставит барабан в real-time микшер (вызывается из любого потока, 0 мс планировщика).
+    /// Мгновенно запускает барабан в real-time микшере (0 мс задержки планировщика).
     func trigger(zone: DrumZoneID, velocity: Int) {
         guard !muteBuiltInAudio, isAudioOutputActive,
               let zoneIdx = DrumZoneID.allCases.firstIndex(of: zone) else { return }
         let vel = Float(max(1, min(127, velocity))) / 127.0
         let gain = 0.22 + 0.78 * vel
+
+        micLock.lock()
+        lastSpeakerOutputTime = ProcessInfo.processInfo.systemUptime
+        micLock.unlock()
 
         voiceLock.lock()
         if activeVoices.count >= maxVoices {
